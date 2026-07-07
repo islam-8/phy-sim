@@ -1,13 +1,7 @@
-# Python virtual environment
 venv/
 .venv/
 env/
 __pycache__/
 *.pyc
-
-# Temporarily ignore heavy generated plots for clean initial push
-results/*.png
-
-# System logs
 .DS_Store
 Thumbs.db
