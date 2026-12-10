@@ -1,84 +1,153 @@
-"""
-Deliverable 2: Constellation diagrams before vs after MIMO (ZF/MMSE)
-precoding + equalization, showing how the DSP chain cleans up the signal
-that was corrupted by Rayleigh fading + multi-user interference.
-Saves: results/constellation_before_after.png
+"""Received 16-QAM constellation of a massive-MIMO downlink, without and with RZF precoding.
+
+64 base-station antennas serve 8 single-antenna users at 20 dB total transmit SNR over i.i.d.
+Rayleigh fading with perfect channel knowledge. Every user only divides by its own effective
+gain (scalar equalisation), so what is left of the other users' streams shows up as spread.
+Writes results/constellation_before_after.png.
 """
 
-import sys
-import os
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
+from matplotlib import pyplot as plt
 
-from simulator import simulate_mimo_constellation
+import plotstyle as ps
+from phy_sim.channel import awgn, snr_db_to_noise_var
+from phy_sim.mimo import make_precoder, rayleigh_channel
+from phy_sim.modulation import QAMModem
 
-ROYAL_BLUE = '#1E3A8A'
-GOLD = '#C9A227'
-NAVY_BG = '#0B1220'
-LIGHT_BLUE = '#5B8DEF'
-GRID_COLOR = '#2A3550'
-
-plt.rcParams.update({
-    'figure.facecolor': NAVY_BG,
-    'axes.facecolor': NAVY_BG,
-    'axes.edgecolor': '#4A5578',
-    'axes.labelcolor': '#E8ECF7',
-    'text.color': '#E8ECF7',
-    'xtick.color': '#B8C0D9',
-    'ytick.color': '#B8C0D9',
-    'grid.color': GRID_COLOR,
-    'font.size': 11,
-    'font.family': 'DejaVu Sans',
-})
+N_TX, N_USERS, M, SNR_DB = 64, 8, 16, 20.0
+LIMIT = 1.5  # half-width of the plotted window
 
 
-def main():
-    M = 256
-    snr_db = 25
-    print(f"Simulating {M}-QAM MIMO link at {snr_db} dB SNR...")
-    out = simulate_mimo_constellation(M=M, Nt=64, Nr=64, snr_db=snr_db, precoder='mmse', n_symbols=10000)
+def describe_errors(errors: int, bits: int) -> str:
+    return f"no bit errors in {bits:,} bits" if errors == 0 else f"BER {errors / bits:.2f}"
 
-    tx = out['tx_symbols']
-    rx_before = out['rx_before']
-    rx_after = out['rx_after']
 
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+def subtitle_line(ax, text: str) -> None:
+    """A secondary-colour line between the title and the plot."""
+    ax.text(
+        0.0,
+        1.02,
+        text,
+        transform=ax.transAxes,
+        ha="left",
+        va="bottom",
+        fontsize=8.5,
+        color=ps.TEXT_SECONDARY,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quick", action="store_true", help="small sample, for smoke tests")
+    parser.add_argument(
+        "--results-dir",
+        type=Path,
+        default=None,
+        help="output folder (default: results/, or results/quick/ with --quick)",
+    )
+    args = parser.parse_args()
+    results_dir = args.results_dir or ps.default_results_dir(args.quick)
+
+    rng = np.random.default_rng(2026)
+    modem = QAMModem(M)
+    n_channels, n_symbols = (4, 25) if args.quick else (40, 100)
+    H = rayleigh_channel(N_USERS, N_TX, rng, batch=(n_channels,))
+    bits = rng.integers(
+        0, 2, size=(n_channels, N_USERS, n_symbols * modem.bits_per_symbol), dtype=np.uint8
+    )
+    symbols = modem.modulate(bits)
+    noise_var = snr_db_to_noise_var(SNR_DB)
+
+    panels = []
+    for name, title, color in (
+        ("none", "No precoding", ps.REFERENCE),
+        ("rzf", "RZF precoding", ps.AQUA),
+    ):
+        W = make_precoder(name, H, noise_var)
+        G = H @ W
+        received = awgn(G @ symbols, noise_var, rng)
+        equalised = received / np.diagonal(G, axis1=-2, axis2=-1)[..., None]
+        errors = int(np.sum(modem.demodulate_hard(equalised) != bits))
+        panels.append((title, color, equalised.ravel(), describe_errors(errors, bits.size)))
+
+    ps.apply_style()
+    fig, axes = plt.subplots(1, 3, figsize=(11.6, 4.4), constrained_layout=True)
+    fig.get_layout_engine().set(rect=(0, 0.08, 1, 0.92))
+    ideal = modem.constellation()
+    boundary = 2.0 / modem.norm  # decision thresholds sit midway between amplitude levels
 
     ax = axes[0]
-    ax.scatter(tx.real, tx.imag, s=2, color=GOLD, alpha=0.6)
-    ax.set_title('Ideal Transmitted\nConstellation (256-QAM)', color='white', fontweight='bold')
+    ax.scatter(ideal.real, ideal.imag, s=26, color=ps.TEXT_PRIMARY, zorder=3)
+    for k, point in enumerate(ideal):
+        label = format(k, f"0{modem.bits_per_symbol}b")
+        ax.annotate(
+            label,
+            (point.real, point.imag),
+            xytext=(0, 8),
+            textcoords="offset points",
+            ha="center",
+            fontsize=7,
+            color=ps.TEXT_SECONDARY,
+        )
+    ax.set_title("Transmitted 16-QAM", pad=18)
+    subtitle_line(ax, "Gray labels: neighbours differ in one bit")
 
-    ax = axes[1]
-    ax.scatter(rx_before.real, rx_before.imag, s=1, color='#E05C5C', alpha=0.35)
-    ax.set_title('Received — Before MIMO Processing\n(Rayleigh fading + AWGN, no equalization)',
-                 color='white', fontweight='bold')
+    for ax, (title, color, points, summary) in zip(axes[1:], panels, strict=True):
+        inside = (np.abs(points.real) <= LIMIT) & (np.abs(points.imag) <= LIMIT)
+        ax.scatter(
+            points.real[inside],
+            points.imag[inside],
+            s=4,
+            color=color,
+            alpha=0.35,
+            linewidths=0,
+            zorder=2,
+        )
+        ax.scatter(
+            ideal.real,
+            ideal.imag,
+            s=30,
+            facecolor="none",
+            edgecolor=ps.TEXT_PRIMARY,
+            linewidths=0.9,
+            zorder=3,
+        )
+        outside = 100.0 * (1.0 - inside.mean())
+        ax.set_title(title, pad=18)
+        if outside >= 1.0:
+            summary += f" \u00b7 {outside:.0f}% of points outside the window"
+        subtitle_line(ax, summary)
 
-    ax = axes[2]
-    ax.scatter(rx_after.real, rx_after.imag, s=2, color=LIGHT_BLUE, alpha=0.5)
-    ax.set_title('Received — After MIMO Processing\n(MMSE precoding + equalization)',
-                 color='white', fontweight='bold')
-
-    lim = max(np.max(np.abs(rx_before.real)), np.max(np.abs(rx_before.imag))) * 1.05
     for ax in axes:
-        ax.set_xlim(-lim, lim)
-        ax.set_ylim(-lim, lim)
-        ax.set_xlabel('In-Phase (I)')
-        ax.set_ylabel('Quadrature (Q)')
-        ax.axhline(0, color=GRID_COLOR, linewidth=0.8)
-        ax.axvline(0, color=GRID_COLOR, linewidth=0.8)
-        ax.grid(True, alpha=0.25)
-        ax.set_aspect('equal')
+        for edge in (-boundary, 0.0, boundary):  # decision regions of the hard demodulator
+            ax.axvline(edge, color=ps.GRID, linewidth=0.8, zorder=1)
+            ax.axhline(edge, color=ps.GRID, linewidth=0.8, zorder=1)
+        ax.set_xlim(-LIMIT, LIMIT)
+        ax.set_ylim(-LIMIT, LIMIT)
+        ax.set_aspect("equal")
+        ax.set_xlabel("In-phase")
+        ax.grid(False)
+    axes[0].set_ylabel("Quadrature")
 
-    fig.suptitle(f'MIMO DSP Chain — Constellation Cleanup (64x64 Rayleigh, SNR={snr_db} dB)',
-                 color=GOLD, fontsize=14, fontweight='bold', y=1.03)
-    fig.tight_layout()
+    path = ps.finish(
+        fig,
+        "constellation_before_after.png",
+        results_dir,
+        subtitle=(
+            f"{N_TX} antennas, {N_USERS} users, {SNR_DB:.0f} dB total transmit SNR, "
+            "i.i.d. Rayleigh, perfect CSI, scalar per-user equalisation. No precoding: user k's "
+            "stream is sent from antenna k only.\n"
+            f"{n_channels * N_USERS * n_symbols:,} received symbols per panel; rings mark the "
+            "ideal points."
+        ),
+    )
+    print("wrote", path)
 
-    out_path = os.path.join(os.path.dirname(__file__), '..', 'results', 'constellation_before_after.png')
-    fig.savefig(out_path, dpi=160, bbox_inches='tight', facecolor=NAVY_BG)
-    print(f"Saved: {out_path}")
 
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
